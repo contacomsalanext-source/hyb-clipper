@@ -1,0 +1,25 @@
+HYB Clipper 1.0-rc2 (candidata; ainda não validada no MSI)
+
+USAR (pacote gerado na nuvem)
+Extraia o ZIP inteiro, abra o MSI App Player e depois HYBClipper.exe. F9 salva o replay.
+Não precisa instalar nada (só ter o driver NVIDIA atualizado).
+
+TESTAR NO SEU PC
+- O app mostra "replay 15/15 s" e a linha "Áudio" diz "capturando o emulador".
+- Toque música/Discord junto: o clipe deve ter SOMENTE o som do jogo.
+- Sincronia: grave um tiro e confira som x imagem.
+- Janela em segundo plano e minimizada (minimizada não entrega imagem).
+- FPS/frametime com o app fechado e aberto; CPU, RAM, GPU e VRAM no Gerenciador de Tarefas.
+Som fora de sincronia: em config.json, "ajuste_audio_ms" (positivo atrasa o som, negativo adianta).
+O vídeo tem taxa variável, até 60 fps, sem quadros repetidos. Clipe: 15,0 a 15,5 s.
+Se falhar, envie o ffmpeg.log.
+
+Áudio indisponível: o vídeo é gravado sem som; veja audio.log.
+
+LIMITAÇÕES
+- Áudio isolado: a Microsoft documenta build 20348; o OBS usa o mesmo recurso desde o Windows 10 2004. Testar no 19045.
+- Se outro processo, fora da árvore do HD-Player.exe, tocar o som do jogo, ele não será capturado.
+- hyb.log registra salvamentos, falhas e, a cada 60 s, FPS, buffer e uso da GPU. CPU/RAM: Gerenciador de Tarefas.
+
+INSTALAÇÃO
+Execute HYBClipper-Setup.exe. Configurações e logs ficam em %LOCALAPPDATA%\HYB Clipper.
