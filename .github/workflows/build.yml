@@ -1,0 +1,132 @@
+name: HYB Clipper portatil
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Compilar audio (C++)
+        id: cpp
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo /O2 /MT /W3 /EHsc /utf-8 hyb_audio.cpp
+      - name: Compilar app
+        id: app
+        run: |
+          pip install pyinstaller
+          pyinstaller --onedir --noconsole --name HYBClipper hyb_clipper.py
+      - name: Baixar FFmpeg 8.1 e montar a pasta
+        run: |
+          curl.exe -fL -o ff.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-8.1.zip
+          Expand-Archive ff.zip ff
+          $d = "dist/HYBClipper"
+          Copy-Item ff/*/bin/ffmpeg.exe, hyb_audio.exe, LEIAME.txt $d
+          Copy-Item ff/*/LICENSE.txt "$d/FFMPEG-LICENSE.txt"
+      - name: Validar
+        id: validar
+        run: |
+          $d = "dist/HYBClipper"
+          if (-not ((& $d/ffmpeg.exe -hide_banner -h filter=gfxcapture) -match "max_framerate")) { throw "sem gfxcapture" }
+          if (-not ((& $d/ffmpeg.exe -hide_banner -encoders) -match "h264_nvenc")) { throw "sem nvenc" }
+          python testar.py (Resolve-Path ff/*/bin/ffmpeg.exe).Path
+          if ($LASTEXITCODE) { throw "teste do buffer falhou" }
+          $p = Start-Process $d/HYBClipper.exe -PassThru
+          Start-Sleep 10
+          if ($p.HasExited) { throw "HYBClipper fechou sozinho" }
+          Stop-Process -Id $p.Id -Force
+      - name: Teste do motor de audio
+        id: audio
+        run: |
+          $tone = Start-Process powershell -PassThru -ArgumentList '-c', '(New-Object Media.SoundPlayer C:\Windows\Media\Alarm01.wav).PlayLooping(); Start-Sleep 20'
+          $p = Start-Process dist/HYBClipper/hyb_audio.exe -ArgumentList $tone.Id -RedirectStandardOutput a.pcm -RedirectStandardError a.err -PassThru
+          Start-Sleep 8
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          $log = Get-Content a.err -Raw
+          $bytes = (Get-Item a.pcm).Length
+          if ($log -match "AUDIO ATIVO") { $r = "VALIDADO: ativacao e PCM com som" }
+          elseif (($log -match "AUDIO OK") -and ($bytes -gt 0)) { $r = "PARCIAL: ativacao e PCM; som real NAO validado" }
+          elseif ($log -match "AUDIO FALHA") { $r = "NAO VALIDADO: ativacao falhou neste ambiente" }
+          else { throw "hyb_audio nao respondeu" }
+          $log
+          "::warning::$r"
+          "$r | $bytes bytes | servidor do CI, nao e Windows 10 19045" | Set-Content dist/HYBClipper/TESTE_AUDIO_CI.txt
+      - name: Conferir a pasta final
+        run: |
+          foreach ($f in "HYBClipper.exe","_internal","ffmpeg.exe","hyb_audio.exe","LEIAME.txt","FFMPEG-LICENSE.txt","TESTE_AUDIO_CI.txt") {
+            if (-not (Test-Path "dist/HYBClipper/$f")) { throw "falta $f" }
+          }
+      - name: Captura real de uma janela (informativa, sem NVENC)
+        run: |
+          $n = Start-Process notepad -PassThru; Start-Sleep 5; $n.Refresh()
+          $f = "gfxcapture=hwnd=$($n.MainWindowHandle):max_framerate=60:capture_cursor=0:width=1920:height=1080:resize_mode=scale_aspect,hwdownload,format=bgra[v]"
+          $p = Start-Process dist/HYBClipper/ffmpeg.exe -PassThru -RedirectStandardError cap.txt -ArgumentList "-v error -filter_complex `"$f`" -map `"[v]`" -frames:v 1 -y shot.png"
+          if (-not $p.WaitForExit(20000)) { $p.Kill() }
+          $r = if (Test-Path shot.png) { "APROVADO" } else { "NAO VALIDADO neste ambiente: $(Get-Content cap.txt -Raw)" }
+          $r; $r | Set-Content captura.txt
+      - name: Gerar o instalador (Inno Setup)
+        id: setup
+        run: |
+          choco upgrade innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
+          if ($LASTEXITCODE) { throw "Inno Setup falhou" }
+      - name: Testar instalacao, atualizacao e desinstalacao
+        id: inst
+        run: |
+          $dir = "C:\Teste HYB\HYB Clipper"
+          $cfg = "$env:LOCALAPPDATA\HYB Clipper\config.json"
+          function Instalar {
+            $p = Start-Process .\HYBClipper-Setup.exe -Wait -PassThru -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$dir`""
+            if ($p.ExitCode) { throw "instalador saiu com codigo $($p.ExitCode)" }
+          }
+          Instalar
+          foreach ($f in "HYBClipper.exe","ffmpeg.exe","hyb_audio.exe","_internal","unins000.exe") { if (-not (Test-Path "$dir\$f")) { throw "falta $f" } }
+          if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath("Desktop")) "HYB Clipper.lnk"))) { throw "sem atalho na area de trabalho" }
+          $p = Start-Process "$dir\HYBClipper.exe" -ArgumentList "--autoteste" -PassThru; $null = $p.Handle
+          if (-not $p.WaitForExit(60000) -or $p.ExitCode) { throw "autoteste do app instalado falhou" }
+          New-Item -ItemType Directory -Force (Split-Path $cfg) | Out-Null
+          '{"ajuste_audio_ms": -123}' | Set-Content $cfg
+          $app = Start-Process "$dir\HYBClipper.exe" -PassThru; Start-Sleep 10
+          if ($app.HasExited) { throw "app instalado fechou sozinho" }
+          Instalar  # atualizacao com o app aberto
+          if ((Get-Content $cfg -Raw) -notmatch "-123") { throw "atualizacao apagou a configuracao" }
+          if (Get-Process HYBClipper -ErrorAction SilentlyContinue) { throw "app continuou aberto na atualizacao" }
+          Start-Process "$dir\unins000.exe" -Wait -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES"
+          Start-Sleep 5
+          if (Test-Path "$dir\HYBClipper.exe") { throw "desinstalacao incompleta" }
+      - name: Relatorio de testes
+        if: always()
+        env:
+          CPP: ${{ steps.cpp.outcome }}
+          APP: ${{ steps.app.outcome }}
+          VAL: ${{ steps.validar.outcome }}
+          AUD: ${{ steps.audio.outcome }}
+          INS: ${{ steps.inst.outcome }}
+        run: |
+          $r = @(
+            "Instalacao limpa, atualizacao e desinstalacao (servidor sem NVIDIA): $env:INS",
+            "Compilacao C++ x64: $env:CPP",
+            "Empacotamento: $env:APP",
+            "Buffer/MP4 1080p sintetico e abertura da interface: $env:VAL",
+            "Helper de audio: $env:AUD - $(Get-Content dist/HYBClipper/TESTE_AUDIO_CI.txt -ErrorAction SilentlyContinue)",
+            "Captura gfxcapture do Bloco de Notas: $(Get-Content captura.txt -Raw -ErrorAction SilentlyContinue)",
+            "NAO TESTADO (exige GPU NVIDIA): codificacao NVENC",
+            "NAO TESTADO (exige Windows 10 22H2): audio isolado, F9, processos orfaos",
+            "NAO TESTADO (exige o MSI): janela, captura do jogo, sincronia, FPS/CPU/RAM/GPU")
+          $r | Add-Content $env:GITHUB_STEP_SUMMARY
+          $r | Set-Content RELATORIO_TESTES.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HYBClipper-Setup
+          path: |
+            HYBClipper-Setup.exe
+            RELATORIO_TESTES.txt
+          if-no-files-found: error
+      - name: Publicar o instalador para download direto
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v1.0-rc2-$env:GITHUB_RUN_NUMBER" HYBClipper-Setup.exe RELATORIO_TESTES.txt --prerelease --title "HYB Clipper 1.0-rc2" --notes "Candidata ainda nao testada com o MSI em GPU NVIDIA."
