@@ -88,14 +88,14 @@ class Ring:
             if self.start is not None:
                 self.cur += data[a:size]
 
-    def snapshot(self):
+    def snapshot(self, limit=15):
         """(pedaços, segundos, quadros). Só copia o bloco em aberto."""
         with self.lock:
             if self.start is None:
                 return None
             blocks = [*self.gops, (bytes(self.cur), self.start, self.frames)]
             end, psi = self.end, list(self.psi.values())
-        while len(blocks) > 1 and span(blocks[1][1], end) >= 15:
+        while len(blocks) > 1 and span(blocks[1][1], end) >= limit:
             del blocks[0]
         return (psi + [b[0] for b in blocks], span(blocks[0][1], end),
                 sum(b[2] for b in blocks))
@@ -196,8 +196,9 @@ class Recorder:
         self.cfg, self.proc, self.audio, self.log = cfg, None, None, None
         self.ring, self.hwnd, self.busy = Ring(), None, threading.Lock()
         self.sound, self.error, self.starting, self.closed = "", "", False, False
-        self.t0, self.pid = 0, 0
+        self.t0, self.pid, self.audio_pid = 0, 0, 0
         self.pcm, self.pcm_lock, self.pcm_t = collections.deque(), threading.Lock(), 0
+        self.prev = None  # buffer de antes do último reinício
 
     def read_audio(self, p, pcm):
         """Áudio fica na RAM, fora do FFmpeg: assim ele nunca segura o vídeo."""
@@ -210,16 +211,16 @@ class Recorder:
                 pcm.append(data)
                 self.pcm_t = time.time()
                 size += n
-                while size - len(pcm[0]) >= 192000 * 20:
+                while size - len(pcm[0]) >= 192000 * 40:
                     size -= len(pcm.popleft())
 
-    def audio_for(self, seconds):
+    def audio_for(self, ring, seconds):
         """PCM do mesmo intervalo de tempo real que o vídeo do buffer."""
         with self.pcm_lock:
             data, newest = b"".join(self.pcm), self.pcm_t
         if not data:
             return b""
-        lag = newest - self.ring.last  # > 0: o áudio é mais novo que o vídeo
+        lag = newest - ring.last  # > 0: o áudio é mais novo que o vídeo
         if lag >= 0:
             data = data[:max(len(data) - int(lag * 48000) * 4, 0)]
         else:
@@ -265,10 +266,14 @@ class Recorder:
                 return
             self.hwnd, pid = target
             self.pid = pid
-            self.audio = self.start_audio(pid)
-            self.pcm = collections.deque()
-            if self.audio:
-                threading.Thread(target=self.read_audio, args=(self.audio, self.pcm), daemon=True).start()
+            # o áudio só é reiniciado se o emulador mudou ou o motor caiu
+            if not (self.audio and self.audio.poll() is None and self.audio_pid == pid):
+                if self.audio:
+                    self.audio.kill()
+                self.audio, self.audio_pid = self.start_audio(pid), pid
+                self.pcm = collections.deque()
+                if self.audio:
+                    threading.Thread(target=self.read_audio, args=(self.audio, self.pcm), daemon=True).start()
             if self.cfg.get("captura", "tela") == "janela":
                 src = (f"gfxcapture=hwnd={self.hwnd}:max_framerate=60:capture_cursor=0:width=1920:height=1080:"
                        f"resize_mode=scale_aspect:scale_mode=bicubic,{CAP60}[v]")
@@ -302,6 +307,8 @@ class Recorder:
         ring = None
         while data := proc.stdout.read1(65536):
             if ring is None:  # o buffer antigo só é trocado quando há imagem nova
+                if self.ring.start is not None:
+                    self.prev = self.ring
                 ring = self.ring = Ring()
             ring.feed(data)
 
@@ -314,30 +321,42 @@ class Recorder:
     def save(self):
         if not self.busy.acquire(blocking=False):
             return "Já estou salvando"
-        p = part = raw = None
+        p = part = None
+        temps = []
         try:
             clip = self.ring.snapshot()
             if not clip:
                 return "Replay ainda não disponível"
-            chunks, seconds, frames = clip
+            parts = [(self.ring, clip)]
+            missing = 15 - clip[1]
+            if missing > 0.5 and self.prev and time.time() - self.prev.last < 30:
+                old = self.prev.snapshot(missing)
+                if old:
+                    parts.insert(0, (self.prev, old))
+            seconds = sum(c[1] for _, c in parts)
+            frames = sum(c[2] for _, c in parts)
             out = Path(self.cfg["pasta"])
             out.mkdir(parents=True, exist_ok=True)
             dest = out / f"HYB_{time.strftime('%Y%m%d_%H%M%S')}_{time.time_ns() % 1000000:06d}.mp4"
             part = dest.with_suffix(".part")
+            listing = dest.with_suffix(".lst")
+            temps.append(listing)
+            for i, (_, c) in enumerate(parts):
+                temps.append(dest.with_suffix(f".{i}.ts"))
+                with open(temps[-1], "wb") as f:
+                    f.writelines(c[0])
+            listing.write_text("".join(f"file '{t.name}'\n" for t in temps[1:]), "utf-8")
             args = ["-c", "copy"]
-            pcm = self.audio_for(seconds)
-            if pcm:
+            sounds = [self.audio_for(ring, c[1]) for ring, c in parts]
+            if all(sounds):
                 raw = dest.with_suffix(".pcm")
-                raw.write_bytes(pcm)
+                temps.append(raw)
+                raw.write_bytes(b"".join(sounds))
                 args = ["-itsoffset", str(self.cfg.get("ajuste_audio_ms", 0) / 1000),
                         "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", str(raw),
                         "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k"]
-            p = subprocess.Popen([FFMPEG, "-v", "error", "-f", "mpegts", "-i", "pipe:0", *args,
-                                  "-movflags", "+faststart", "-f", "mp4", str(part)],
-                                 stdin=subprocess.PIPE, creationflags=NOWIN)
-            for chunk in chunks:
-                p.stdin.write(chunk)
-            p.stdin.close()
+            p = subprocess.Popen([FFMPEG, "-v", "error", "-f", "concat", "-safe", "0", "-i", str(listing), *args,
+                                  "-movflags", "+faststart", "-f", "mp4", str(part)], creationflags=NOWIN)
             if p.wait(60):
                 return "Falha ao salvar"
             part.replace(dest)
@@ -348,12 +367,12 @@ class Recorder:
         finally:
             if p and p.poll() is None:
                 p.kill()
-            for leftover in (part, raw):
+            for leftover in (part, *temps):
                 if leftover:
                     leftover.unlink(missing_ok=True)
             self.busy.release()
 
-    def stop(self):
+    def stop(self, keep_audio=False):
         if self.alive():
             try:
                 self.proc.stdin.write(b"q")
@@ -363,43 +382,45 @@ class Recorder:
                 pass
             if self.alive():
                 self.proc.kill()
-        if self.audio:
+        if self.audio and not keep_audio:
             self.audio.kill()
-        self.proc = self.audio = None
+            self.audio = None
+        self.proc = None
         if self.log:
             self.log.close()
 
 class Hotkey:
+    """Lê a tecla direto: funciona com o jogo em foco e não bloqueia o MSI."""
     def __init__(self, vk, events):
-        self.ready, self.tid = threading.Event(), 0
-        self.thread = threading.Thread(target=self.run, args=(vk, events), daemon=True)
-        self.thread.start()
-        self.ready.wait(2)
+        self.running = True
+        threading.Thread(target=self.run, args=(vk, events), daemon=True).start()
 
     def run(self, vk, events):
-        W = wintypes
-        M = ctypes.POINTER(W.MSG)
-        register = win("user32", "RegisterHotKey", W.BOOL, W.HWND, ctypes.c_int, W.UINT, W.UINT)
-        get = win("user32", "GetMessageW", W.BOOL, M, W.HWND, W.UINT, W.UINT)
-        msg = W.MSG()
-        # cria a fila de mensagens antes de stop() poder postar nela
-        win("user32", "PeekMessageW", W.BOOL, M, W.HWND, W.UINT, W.UINT, W.UINT)(ctypes.byref(msg), None, 0, 0, 0)
-        self.tid = win("kernel32", "GetCurrentThreadId", W.DWORD)()
-        ok = register(None, 1, 0x4000, vk)
-        self.ready.set()
-        if not ok:
-            events.put("Atalho em uso por outro programa")
-            return
-        while get(ctypes.byref(msg), None, 0, 0) > 0:
-            if msg.message == 0x0312:
+        key = win("user32", "GetAsyncKeyState", ctypes.c_short, ctypes.c_int)
+        was = False
+        while self.running:
+            down = bool(key(vk) & 0x8000)
+            if down and not was:
+                log("tecla de salvar recebida")
                 events.put("save")
-        win("user32", "UnregisterHotKey", W.BOOL, W.HWND, ctypes.c_int)(None, 1)
+            was = down
+            time.sleep(0.03)
 
     def stop(self):
-        if self.thread.is_alive():
-            win("user32", "PostThreadMessageW", wintypes.BOOL, wintypes.DWORD, wintypes.UINT,
-                wintypes.WPARAM, wintypes.LPARAM)(self.tid, 0x0012, 0, 0)
-            self.thread.join(2)
+        self.running = False
+
+def beep():  # confirma o salvamento sem sair do jogo
+    try:
+        import winsound
+        winsound.MessageBeep()
+    except (ImportError, RuntimeError):
+        pass
+
+def ffmpeg_tail():
+    try:
+        return " | ".join((DATA / "ffmpeg.log").read_text(errors="replace").splitlines()[-4:])
+    except OSError:
+        return ""
 
 def kill_children_on_exit():
     """Job Object: FFmpeg e helper morrem junto com o app, mesmo se ele travar."""
@@ -422,16 +443,23 @@ IMG = {
     "logo": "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",
 }
 
-def round_window(root, w, h, radius=28):
-    """Tira a barra do Windows e arredonda o painel, mantendo o ícone na barra de tarefas."""
+def frameless(root, w, h):
+    """Painel sem borda e arredondado, com ícone na barra de tarefas. Devolve a função de minimizar."""
     W, H, I = wintypes, wintypes.HWND, ctypes.c_int
+    root.overrideredirect(True)  # o Tk sabe que não há borda: o tamanho fica exato
+    x, y = (root.winfo_screenwidth() - w) // 2, (root.winfo_screenheight() - h) // 2
+    root.geometry(f"{w}x{h}+{x}+{y}")
     root.update_idletasks()
     hwnd = win("user32", "GetParent", H, H)(root.winfo_id())
-    style = win("user32", "GetWindowLongW", ctypes.c_long, H, I)(hwnd, -16)
-    win("user32", "SetWindowLongW", ctypes.c_long, H, I, ctypes.c_long)(hwnd, -16, style & ~0x00C40000)
-    region = win("gdi32", "CreateRoundRectRgn", W.HRGN, I, I, I, I, I, I)(0, 0, w + 1, h + 1, radius, radius)
+    get = win("user32", "GetWindowLongW", ctypes.c_long, H, I)
+    put = win("user32", "SetWindowLongW", ctypes.c_long, H, I, ctypes.c_long)
+    show = win("user32", "ShowWindow", W.BOOL, H, I)
+    put(hwnd, -20, (get(hwnd, -20) | 0x40000) & ~0x80)
+    show(hwnd, 0)
+    show(hwnd, 5)
+    region = win("gdi32", "CreateRoundRectRgn", W.HRGN, I, I, I, I, I, I)(0, 0, w + 1, h + 1, 28, 28)
     win("user32", "SetWindowRgn", I, H, W.HRGN, W.BOOL)(hwnd, region, True)
-    win("user32", "SetWindowPos", W.BOOL, H, H, I, I, I, I, W.UINT)(hwnd, None, 0, 0, w, h, 0x26)
+    return lambda: show(hwnd, 6)
 
 def main():
     if "--autoteste" in sys.argv:  # usado pelo compilador
@@ -449,13 +477,13 @@ def main():
     cfg, events, last_start, last_log = load(), queue.Queue(), 0, 0
     try:  # logs novos a cada abertura; apaga salvamentos interrompidos
         (DATA / "ffmpeg.log").write_text("")
-        for part in [*Path(cfg["pasta"]).glob("HYB_*.part"), *Path(cfg["pasta"]).glob("HYB_*.pcm")]:
+        for part in [*Path(cfg["pasta"]).glob("HYB_*.part"), *Path(cfg["pasta"]).glob("HYB_*.pcm"), *Path(cfg["pasta"]).glob("HYB_*.ts"), *Path(cfg["pasta"]).glob("HYB_*.lst")]:
             part.unlink()
     except OSError as e:
         log(e)
     rec = Recorder(cfg)
     root = tk.Tk()
-    root.title("HYB Clipper 1.0-rc7")
+    root.title("HYB Clipper 1.0-rc9")
     root.resizable(False, False)
     art = {name: tk.PhotoImage(data=data) for name, data in IMG.items()}
     root.iconphoto(True, art["logo"])
@@ -491,15 +519,21 @@ def main():
             persist()
 
     def save():
+        info.config(text="Salvando…")
+
         def work():
             msg = rec.save()
             log(msg)
+            if msg.startswith("Salvo"):
+                beep()
             events.put(msg)
         threading.Thread(target=work, daemon=True).start()
 
+    minimize = frameless(root, 340, 432)
+
     def press(event):
-        if event.y < 68 and 270 <= event.x < 296:
-            root.iconify()
+        if event.y < 68 and 268 <= event.x < 296:
+            minimize()
         elif event.y < 68 and event.x >= 296:
             close()
         else:
@@ -517,11 +551,8 @@ def main():
         c.tag_bind(name, "<Button-1>", lambda _, run=action: run())
         c.tag_bind(name, "<Enter>", lambda _: c.config(cursor="hand2"))
         c.tag_bind(name, "<Leave>", lambda _: c.config(cursor=""))
-    try:
-        round_window(root, 340, 432)
-    except OSError as e:
-        log(f"janela arredondada indisponível: {e}")
     hotkey = Hotkey(0x70, events)  # 0x70 = F1
+    failed = [0]
 
     def tick():
         nonlocal last_start, last_log
@@ -532,12 +563,14 @@ def main():
                     save()
                 else:
                     info.config(text=e)
-            if not rec.starting and time.time() - last_start > 3 and (not rec.alive() or rec.lost()):
+            if not rec.starting and time.time() - last_start > 1 and (not rec.alive() or rec.lost()):
                 if rec.proc and rec.proc.poll():
                     msg = f"Captura falhou (código {rec.proc.poll()}): veja ffmpeg.log"
                     log(msg)
-                    info.config(text=msg)
-                rec.stop()
+                    log("ffmpeg: " + ffmpeg_tail())
+                    info.config(text="A captura reiniciou; o replay foi mantido.")
+                    failed[0] = time.time()
+                rec.stop(keep_audio=True)
                 last_start, rec.starting = time.time(), True
                 threading.Thread(target=rec.start, daemon=True).start()
             if rec.error:
@@ -549,6 +582,9 @@ def main():
             else:
                 text = "Aguardando imagem"
             status.config(text=text)
+            if failed[0] and time.time() - failed[0] > 8 and text.startswith("Capturando"):
+                failed[0] = 0
+                info.config(text="Captura da tela · até 60 fps")
             secs = rec.ring.seconds()
             buffered.config(text=f"Replay: {secs:.0f} de 15 s")
             c.coords(bar, 40, 200, 40 + 260 * secs / 15, 200)
@@ -559,7 +595,7 @@ def main():
                 last_log = time.time()
                 threading.Thread(target=lambda: log("fps=%.1f buffer=%.0fMB" % rec.ring.stats()), daemon=True).start()
         finally:
-            root.after(500, tick)
+            root.after(150, tick)
 
     def close():
         rec.closed = True
