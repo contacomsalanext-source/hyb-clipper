@@ -2,7 +2,7 @@
 [Setup]
 AppId={{7F3C2A91-5B8E-4C1D-9A57-48E1C3B6D2F4}
 AppName=HYB Clipper
-AppVersion=1.0-rc2
+AppVersion=1.6-beta
 AppPublisher=HYB
 DefaultDirName={autopf}\HYB Clipper
 PrivilegesRequired=lowest
@@ -20,6 +20,10 @@ Compression=lzma2/max
 SolidCompression=yes
 UninstallDisplayIcon={app}\HYBClipper.exe
 
+#if FileExists(AddBackslash(SourcePath) + "hyb.ico")
+SetupIconFile=hyb.ico
+#endif
+
 [Languages]
 Name: "ptbr"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 
@@ -32,9 +36,13 @@ Type: filesandordirs; Name: "{app}\_internal"
 [Files]
 Source: "dist\HYBClipper\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+#if FileExists(AddBackslash(SourcePath) + "hyb.ico")
+Source: "hyb.ico"; DestDir: "{app}"
+#endif
+
 [Icons]
-Name: "{autoprograms}\HYB Clipper"; Filename: "{app}\HYBClipper.exe"
-Name: "{autodesktop}\HYB Clipper"; Filename: "{app}\HYBClipper.exe"; Tasks: desktopicon
+Name: "{autoprograms}\HYB Clipper"; Filename: "{app}\HYBClipper.exe"; IconFilename: "{app}\hyb.ico"
+Name: "{autodesktop}\HYB Clipper"; Filename: "{app}\HYBClipper.exe"; Tasks: desktopicon; IconFilename: "{app}\hyb.ico"
 
 [Run]
 Filename: "{app}\HYBClipper.exe"; Description: "Abrir o HYB Clipper"; Flags: nowait postinstall skipifsilent
@@ -50,11 +58,4 @@ begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM HYBClipper.exe', '', SW_HIDE, ewWaitUntilTerminated, R);
   Sleep(1000);
   Result := '';
-end;
-
-function InitializeSetup: Boolean;
-begin
-  Result := True;
-  if not (FileExists(ExpandConstant('{sys}\nvEncodeAPI64.dll')) or FileExists(ExpandConstant('{sys}\nvEncodeAPI.dll'))) then
-    Result := SuppressibleMsgBox('Não encontrei o driver NVIDIA com NVENC. O HYB Clipper só grava com uma GPU NVIDIA compatível e driver atualizado.' + #13#10#13#10 + 'Instalar mesmo assim?', mbConfirmation, MB_YESNO, IDYES) = IDYES;
 end;
